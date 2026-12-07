@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# passport - pick, build and install apps for the FoloToy AI Passport.
+#
+# Every app lives on its own feature/<app> branch of this fork. Each one gets a
+# git worktree in $PASSPORT_APPS/<app>, so apps keep their own build folders and
+# switching between them does not rebuild from scratch.
+#
+#   passport list                  apps on the fork (* = has a local folder)
+#   passport install <app> [port]  build <app> and flash it to the Passport
+#   passport new <app>             start a new app from FoloToy's latest main
+#   passport path <app>            print the app's folder (cd "$(passport path dino-hop)")
+#   passport monitor [port]        live device log (Ctrl+] to quit)
+#
+# Settings (environment variables, with defaults):
+#   PASSPORT_REPO    ~/github/ai-passport           fork checkout, stays on main
+#   PASSPORT_APPS    ~/github/ai-passport-apps      one folder per app
+#   PASSPORT_IDF     ~/esp/esp-idf-v5.5.3           ESP-IDF v5.5.3
+#   PASSPORT_PYTHON  ~/.local/bin/python3.12        Python ESP-IDF was installed with
+#   PASSPORT_PORT    first /dev/cu.usbmodem*        serial port
+set -euo pipefail
+
+REPO=${PASSPORT_REPO:-$HOME/github/ai-passport}
+APPS=${PASSPORT_APPS:-$HOME/github/ai-passport-apps}
+IDF=${PASSPORT_IDF:-$HOME/esp/esp-idf-v5.5.3}
+PYTHON=${PASSPORT_PYTHON:-$HOME/.local/bin/python3.12}
+
+die() { echo "passport: $*" >&2; exit 1; }
+
+port() {
+    local p=${1:-${PASSPORT_PORT:-}}
+    if [ -z "$p" ]; then
+        p=$(ls /dev/cu.usbmodem* 2>/dev/null | head -1 || true)
+    fi
+    [ -n "$p" ] || die "no Passport found on USB (plug it in, or pass the port)"
+    echo "$p"
+}
+
+in_idf() {   # in_idf <dir> <command...>: run a command inside the ESP-IDF environment
+    local dir=$1; shift
+    [ -f "$IDF/export.sh" ] || die "ESP-IDF not found at $IDF"
+    local shim
+    shim=$(mktemp -d)
+    ln -s "$PYTHON" "$shim/python3"
+    ln -s "$PYTHON" "$shim/python"
+    (
+        export PATH="$shim:$PATH"
+        # shellcheck disable=SC1091
+        . "$IDF/export.sh" > /dev/null
+        cd "$dir"
+        "$@"
+    )
+    rm -rf "$shim"
+}
+
+idf() { local dir=$1; shift; in_idf "$dir" idf.py "$@"; }
+
+app_dir() {   # make sure feature/<app> has a worktree; print its path
+    local app=$1 dir="$APPS/$1"
+    if [ ! -d "$dir" ]; then
+        git -C "$REPO" fetch -q origin
+        mkdir -p "$APPS"
+        if git -C "$REPO" show-ref -q --verify "refs/heads/feature/$app"; then
+            git -C "$REPO" worktree add -q "$dir" "feature/$app"
+        elif git -C "$REPO" show-ref -q --verify "refs/remotes/origin/feature/$app"; then
+            git -C "$REPO" worktree add -q --track -b "feature/$app" "$dir" "origin/feature/$app"
+        else
+            die "no app '$app' (see: passport list)"
+        fi
+    fi
+    echo "$dir"
+}
+
+cmd=${1:-}
+shift || true
+case "$cmd" in
+list)
+    git -C "$REPO" fetch -q origin || true
+    {
+        git -C "$REPO" for-each-ref --format='%(refname:lstrip=3)' 'refs/remotes/origin/feature/*'
+        git -C "$REPO" for-each-ref --format='%(refname:lstrip=3)' 'refs/heads/feature/*'
+    } | sort -u | while read -r app; do
+        mark=" "
+        [ -d "$APPS/$app" ] && mark="*"
+        printf ' %s %s\n' "$mark" "$app"
+    done
+    ;;
+install)
+    [ $# -ge 1 ] || die "usage: passport install <app> [port]"
+    dir=$(app_dir "$1")
+    p=$(port "${2:-}")
+    echo "==> building $1 ($dir)"
+    idf "$dir" build
+    echo "==> flashing $1 to $p"
+    idf "$dir" -p "$p" flash
+    echo "==> $1 installed"
+    ;;
+new)
+    [ $# -eq 1 ] || die "usage: passport new <app>"
+    [[ $1 =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "use a lowercase-kebab-case name, e.g. space-dodge"
+    dir="$APPS/$1"
+    [ ! -e "$dir" ] || die "$dir already exists"
+    git -C "$REPO" fetch -q upstream
+    mkdir -p "$APPS"
+    git -C "$REPO" worktree add -q --no-track -b "feature/$1" "$dir" upstream/main
+    echo "created feature/$1 from FoloToy's latest main in $dir"
+    echo "when ready: git -C $dir push -u origin feature/$1"
+    ;;
+path)
+    [ $# -eq 1 ] || die "usage: passport path <app>"
+    app_dir "$1"
+    ;;
+monitor)
+    p=$(port "${1:-}")
+    in_idf "$REPO" python -m esp_idf_monitor --port "$p"
+    ;;
+*)
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    [ -z "$cmd" ] || exit 1
+    ;;
+esac
