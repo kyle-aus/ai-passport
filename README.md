@@ -9,12 +9,17 @@ own project overview is in [docs/README.md](docs/README.md).
 ## Install an app
 
 The [`passport`](docs/assets/tools/passport) tool builds any app from this fork and
-flashes it over USB. Only one app runs on the device at a time; installing another
-one replaces it.
+flashes it over USB. With the [App Menu](#1-app-menu) on the Passport it keeps up
+to four apps and you pick one at every power-on; without it, installing an app
+replaces whatever was there.
 
 ```bash
 passport list                 # apps on this fork
-passport install dino-hop     # build + flash (Passport on USB)
+passport install launcher     # the app menu (once)
+passport install dino-hop     # build + flash into the first free menu slot
+passport add app.bin "Name"   # a prebuilt app, e.g. a FoloToy market download
+passport slots                # what is in each slot
+passport remove dino-hop      # empty its slot
 passport new space-dodge      # start a new app from FoloToy's latest main
 passport monitor              # device log
 ```
@@ -30,7 +35,25 @@ ln -s ~/github/ai-passport/docs/assets/tools/passport ~/.local/bin/passport
 
 ## Apps
 
-### 1. Dino Hop
+### 1. App Menu
+
+Branch: [`feature/launcher`](https://github.com/kyle-aus/ai-passport/tree/feature/launcher)
+
+A start-up menu that keeps up to four apps on the Passport. Every power-on shows
+the list. UP/DOWN picks an app and OK starts it; the last one you started is
+already highlighted.
+
+- **How:** a custom second-stage bootloader starts the menu after a real power-on
+  and the chosen app after any other reset. So apps that sleep, such as Pixel
+  Aquarium's hold-OK sleep, wake straight back into themselves.
+- **Slots:** four 1.8 MB app slots. Apps run unchanged and keep their saved data
+  (`nvs` stays at the standard offset).
+- **Names:** the `passport` tool writes each slot's name into a small `applist`
+  partition.
+
+Install: `passport install launcher`, then `passport install <app>` for each app
+
+### 2. Dino Hop
 
 Branch: [`feature/dino-hop`](https://github.com/kyle-aus/ai-passport/tree/feature/dino-hop)
 

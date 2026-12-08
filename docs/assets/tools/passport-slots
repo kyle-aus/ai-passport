@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""passport-slots - manage the app slots of a Passport running the app menu.
+
+Used by the passport tool; run it with ESP-IDF's Python (it needs esptool).
+
+The menu layout (feature/launcher's partitions.csv) has the menu in factory,
+apps in ota_0..ota_3 and a small text partition, applist, that names them:
+    ota_1 pixel-aquarium Pixel Aquarium
+(slot, app id, display name). Installing writes the app, its applist line and
+otadata in one esptool call, so the new app starts straight away; the menu
+comes back at the next power-on.
+
+    passport-slots PORT layout                 exit 0 if the menu layout is on the device
+    passport-slots PORT show                   list the slots
+    passport-slots PORT install BIN ID NAME [SLOT]
+    passport-slots PORT remove ID|SLOT
+"""
+import binascii
+import contextlib
+import io
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+
+import esptool
+from esptool.cmds import detect_chip
+
+PT_OFFSET = 0x8000
+PT_SIZE = 0xC00
+APPLIST_SIZE = 0x1000
+CHIP_ID_C3 = 5
+
+
+class Device:
+    """One esptool connection, used for all reads."""
+
+    def __init__(self, port):
+        self.port = port
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.esp = detect_chip(port)
+            self.esp = self.esp.run_stub()
+
+    def read(self, offset, length):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return bytes(self.esp.read_flash(offset, length))
+
+    def close(self, reset):
+        with contextlib.redirect_stdout(io.StringIO()):
+            if reset:
+                self.esp.hard_reset()
+            self.esp._port.close()
+
+
+def parse_table(raw):
+    parts = []
+    for i in range(0, len(raw), 32):
+        e = raw[i:i + 32]
+        magic, ptype, subtype, offset, size = struct.unpack_from("<HBBII", e)
+        if magic != 0x50AA:
+            break
+        label = e[12:28].split(b"\0")[0].decode("ascii", "replace")
+        parts.append({"type": ptype, "subtype": subtype, "offset": offset, "size": size, "label": label})
+    return parts
+
+
+def ota_slots(parts):
+    return sorted((p for p in parts if p["type"] == 0 and 0x10 <= p["subtype"] < 0x20), key=lambda p: p["subtype"])
+
+
+def find(parts, label):
+    return next((p for p in parts if p["label"] == label), None)
+
+
+def parse_applist(raw):
+    """Return {slot label: (id, name)}; anything that isn't plain text counts as empty."""
+    end = len(raw)
+    for i, b in enumerate(raw):
+        if b in (0x00, 0xFF):
+            end = i
+            break
+    text = raw[:end]
+    if any(b < 0x20 and b not in (0x0A, 0x0D) or b > 0x7E for b in text):
+        return {}
+    out = {}
+    for line in text.decode("ascii").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        f = line.split(None, 2)
+        if len(f) == 3:
+            out[f[0]] = (f[1], f[2].strip())
+    return out
+
+
+def build_applist(entries, slots):
+    lines = ["# AI Passport menu: slot, app id, name (written by the passport tool)"]
+    for s in slots:
+        if s["label"] in entries:
+            app_id, name = entries[s["label"]]
+            lines.append(f"{s['label']} {app_id} {name}")
+    data = ("\n".join(lines) + "\n").encode("ascii")
+    if len(data) > APPLIST_SIZE:
+        sys.exit("passport: applist too long")
+    return data + b"\xff" * (APPLIST_SIZE - len(data))
+
+
+def otadata_for(slot_index, n_slots, size):
+    """otadata that boots ota_<slot_index>: seq is 1-based, slot = (seq - 1) % n."""
+    seq = slot_index + 1
+    crc = binascii.crc32(struct.pack("<I", seq), 0xFFFFFFFF) & 0xFFFFFFFF
+    entry = struct.pack("<I", seq) + b"\xff" * 20 + struct.pack("<I", 0xFFFFFFFF) + struct.pack("<I", crc)
+    sector = entry + b"\xff" * (0x1000 - len(entry))
+    return sector + b"\xff" * (size - len(sector))
+
+
+def image_length(data):
+    """Length of the ESP app image at the start of data (header, segments, checksum, hash)."""
+    if len(data) < 24 or data[0] != 0xE9:
+        return None
+    n_seg = data[1]
+    pos = 24
+    for _ in range(n_seg):
+        if pos + 8 > len(data):
+            return None
+        _, seg_len = struct.unpack_from("<II", data, pos)
+        pos += 8 + seg_len
+    pos += 1                           # checksum byte, then pad to 16
+    pos = (pos + 15) & ~15
+    if data[23]:                       # hash_appended
+        pos += 32
+    return pos if pos <= len(data) else None
+
+
+def load_app(path):
+    """Read an app binary; a merged image (from the FoloToy market) is cut down to its app."""
+    data = open(path, "rb").read()
+    if len(data) > PT_OFFSET + PT_SIZE and data[PT_OFFSET:PT_OFFSET + 2] == b"\xaa\x50":
+        apps = [p for p in parse_table(data[PT_OFFSET:PT_OFFSET + PT_SIZE]) if p["type"] == 0]
+        if not apps:
+            sys.exit(f"passport: {path} is a merged image with no app partition")
+        data = data[apps[0]["offset"]:]
+        print(f"merged image: using the app at 0x{apps[0]['offset']:x}")
+    n = image_length(data)
+    if n is None:
+        sys.exit(f"passport: {path} is not an ESP app image")
+    chip = struct.unpack_from("<H", data, 12)[0]
+    if chip != CHIP_ID_C3:
+        sys.exit(f"passport: {path} is built for chip id {chip}, not the ESP32-C3")
+    return data[:n]
+
+
+def slot_has_app(dev, slot):
+    return dev.read(slot["offset"], 1) == b"\xe9"
+
+
+def read_state(dev):
+    parts = parse_table(dev.read(PT_OFFSET, PT_SIZE))
+    applist = find(parts, "applist")
+    slots = ota_slots(parts)
+    if not applist or not slots or not find(parts, "factory") or not find(parts, "otadata"):
+        return parts, None, slots, {}
+    entries = parse_applist(dev.read(applist["offset"], APPLIST_SIZE))
+    return parts, applist, slots, entries
+
+
+def no_menu():
+    sys.exit("passport: the app menu is not on this Passport yet - run: passport install launcher")
+
+
+def cmd_layout(port):
+    dev = Device(port)
+    _, applist, _, _ = read_state(dev)
+    dev.close(reset=True)
+    sys.exit(0 if applist else 3)
+
+
+def cmd_show(port):
+    dev = Device(port)
+    _, applist, slots, entries = read_state(dev)
+    if not applist:
+        dev.close(reset=True)
+        no_menu()
+    used = {s["label"]: slot_has_app(dev, s) for s in slots}
+    dev.close(reset=True)
+    for i, s in enumerate(slots):
+        if not used[s["label"]]:
+            desc = "(empty)"
+        elif s["label"] in entries:
+            app_id, name = entries[s["label"]]
+            desc = f"{name}  [{app_id}]"
+        else:
+            desc = "(unnamed app)"
+        print(f"  slot {i + 1}  {s['label']:6}  {s['size'] // 1024:5} KB  {desc}")
+
+
+def write_flash(port, pairs):
+    with tempfile.TemporaryDirectory() as tmp:
+        args = [sys.executable, "-m", "esptool", "--chip", "esp32c3", "-p", port,
+                "--after", "hard_reset", "write_flash", "--flash_size", "keep"]
+        for i, (offset, data) in enumerate(pairs):
+            f = os.path.join(tmp, f"part{i}.bin")
+            with open(f, "wb") as fh:
+                fh.write(data)
+            args += [hex(offset), f]
+        subprocess.run(args, check=True)
+
+
+def cmd_install(port, path, app_id, name, slot_arg=None):
+    app = load_app(path)
+    dev = Device(port)
+    parts, applist, slots, entries = read_state(dev)
+    if not applist:
+        dev.close(reset=True)
+        no_menu()
+
+    if slot_arg is not None:
+        idx = int(slot_arg) - 1
+        if not 0 <= idx < len(slots):
+            dev.close(reset=True)
+            sys.exit(f"passport: slot must be 1..{len(slots)}")
+    else:
+        idx = next((i for i, s in enumerate(slots) if entries.get(s["label"], ("",))[0] == app_id), None)
+        if idx is None:
+            idx = next((i for i, s in enumerate(slots)
+                        if s["label"] not in entries and not slot_has_app(dev, s)), None)
+        if idx is None:
+            dev.close(reset=True)
+            sys.exit("passport: every slot is taken - pick one to replace with --slot N (see: passport slots)")
+    slot = slots[idx]
+    if len(app) > slot["size"]:
+        dev.close(reset=True)
+        sys.exit(f"passport: {app_id} is {len(app) // 1024} KB, slot {idx + 1} holds {slot['size'] // 1024} KB")
+    dev.close(reset=False)
+
+    for label, (other_id, _) in list(entries.items()):
+        if other_id == app_id and label != slot["label"]:
+            del entries[label]          # moved to another slot
+    entries[slot["label"]] = (app_id, name)
+    otadata = find(parts, "otadata")
+    print(f"==> writing {name} ({len(app) // 1024} KB) to slot {idx + 1} ({slot['label']})")
+    write_flash(port, [(slot["offset"], app),
+                       (applist["offset"], build_applist(entries, slots)),
+                       (otadata["offset"], otadata_for(idx, len(slots), otadata["size"]))])
+    print(f"==> {name} is in slot {idx + 1} and starting now; the menu shows at the next power-on")
+
+
+def cmd_remove(port, what):
+    dev = Device(port)
+    parts, applist, slots, entries = read_state(dev)
+    if what.isdigit():
+        idx = int(what) - 1 if 0 < int(what) <= len(slots) else None
+    else:
+        idx = next((i for i, s in enumerate(slots) if entries.get(s["label"], ("",))[0] == what), None)
+    dev.close(reset=applist is None or idx is None)
+    if not applist:
+        no_menu()
+    if idx is None:
+        sys.exit(f"passport: no slot or app '{what}' on the Passport (see: passport slots)")
+    slot = slots[idx]
+    entries.pop(slot["label"], None)
+    otadata = find(parts, "otadata")
+    print(f"==> clearing slot {idx + 1} ({slot['label']})")
+    # Blank the image header so the menu shows the slot as empty, and point
+    # otadata back at the menu in case this was the app it would boot.
+    write_flash(port, [(slot["offset"], b"\xff" * 0x1000),
+                       (applist["offset"], build_applist(entries, slots)),
+                       (otadata["offset"], b"\xff" * otadata["size"])])
+
+
+def main(argv):
+    if len(argv) < 2:
+        sys.exit(__doc__)
+    port, cmd, rest = argv[0], argv[1], argv[2:]
+    if cmd == "layout" and not rest:
+        cmd_layout(port)
+    elif cmd == "show" and not rest:
+        cmd_show(port)
+    elif cmd == "install" and len(rest) in (3, 4):
+        cmd_install(port, *rest)
+    elif cmd == "remove" and len(rest) == 1:
+        cmd_remove(port, rest[0])
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except esptool.FatalError as e:
+        sys.exit(f"passport: {e}")

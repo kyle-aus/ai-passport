@@ -11,11 +11,21 @@
 #   passport path <app>            print the app's folder (cd "$(passport path dino-hop)")
 #   passport monitor [port]        live device log (Ctrl+] to quit)
 #
+# App menu (keeps several apps on the Passport, picked at every power-on):
+#   passport install launcher      put the menu on the Passport (once); after
+#                                  that, install puts each app in a menu slot
+#   passport slots [port]          what is in each slot
+#   passport add <file.bin> <name> add a prebuilt app, e.g. a FoloToy market download
+#   passport remove <app|slot>     empty a slot
+#   install and add take --slot N (replace that slot) and install takes
+#   --name "Name" (the menu title; default: the app id in Title Case)
+#
 # Settings (environment variables, with defaults):
 #   PASSPORT_REPO    ~/github/ai-passport           fork checkout, stays on main
 #   PASSPORT_APPS    ~/github/ai-passport-apps      one folder per app
 #   PASSPORT_IDF     ~/esp/esp-idf-v5.5.3           ESP-IDF v5.5.3
 #   PASSPORT_PYTHON  ~/.local/bin/python3.12        Python ESP-IDF was installed with
+#   PASSPORT_IDF_PY  ~/.espressif/python_env/idf5.5_py3.12_env/bin/python   ESP-IDF's venv
 #   PASSPORT_PORT    first /dev/cu.usbmodem*        serial port
 set -euo pipefail
 
@@ -23,13 +33,17 @@ REPO=${PASSPORT_REPO:-$HOME/github/ai-passport}
 APPS=${PASSPORT_APPS:-$HOME/github/ai-passport-apps}
 IDF=${PASSPORT_IDF:-$HOME/esp/esp-idf-v5.5.3}
 PYTHON=${PASSPORT_PYTHON:-$HOME/.local/bin/python3.12}
+IDF_PY=${PASSPORT_IDF_PY:-$HOME/.espressif/python_env/idf5.5_py3.12_env/bin/python}
+TOOLS=$(dirname "$(realpath "$0")")
 
 die() { echo "passport: $*" >&2; exit 1; }
 
 port() {
     local p=${1:-${PASSPORT_PORT:-}}
     if [ -z "$p" ]; then
-        p=$(ls /dev/cu.usbmodem* 2>/dev/null | head -1 || true)
+        # Espressif's USB serial shows up as usbmodem<digits>; phones use their serial number.
+        p=$(ls /dev/cu.usbmodem[0-9]* 2>/dev/null | head -1 || true)
+        [ -n "$p" ] || p=$(ls /dev/cu.usbmodem* 2>/dev/null | head -1 || true)
     fi
     [ -n "$p" ] || die "no Passport found on USB (plug it in, or pass the port)"
     echo "$p"
@@ -53,6 +67,40 @@ in_idf() {   # in_idf <dir> <command...>: run a command inside the ESP-IDF envir
 }
 
 idf() { local dir=$1; shift; in_idf "$dir" idf.py "$@"; }
+
+slots() { "$IDF_PY" "$TOOLS/passport-slots" "$@"; }   # slots <port> <command...>
+
+has_menu() {   # has_menu <port>: is the app menu on the Passport?
+    local rc=0
+    slots "$1" layout || rc=$?
+    case $rc in
+        0) return 0 ;;
+        3) return 1 ;;
+        *) die "could not read the Passport on $1" ;;
+    esac
+}
+
+title_case() { echo "$1" | tr '_-' '  ' | awk '{ for (i = 1; i <= NF; i++) $i = toupper(substr($i, 1, 1)) substr($i, 2) } 1'; }
+
+slug() { echo "$1" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/^-//; s/-$//'; }
+
+app_bin() {   # app_bin <dir>: the app image idf.py built
+    python3 -c 'import json, os, sys
+d = json.load(open(os.path.join(sys.argv[1], "build", "project_description.json")))
+print(os.path.join(d["build_dir"], d["app_bin"]))' "$1"
+}
+
+# Pull --slot N / --name X out of the arguments; what is left stays in ARGS.
+parse_opts() {
+    SLOT="" NAME="" ARGS=()
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --slot) [ $# -ge 2 ] || die "--slot needs a number"; SLOT=$2; shift 2 ;;
+            --name) [ $# -ge 2 ] || die "--name needs a value"; NAME=$2; shift 2 ;;
+            *) ARGS+=("$1"); shift ;;
+        esac
+    done
+}
 
 app_dir() {   # make sure feature/<app> has a worktree; print its path
     local app=$1 dir="$APPS/$1"
@@ -85,14 +133,44 @@ list)
     done
     ;;
 install)
-    [ $# -ge 1 ] || die "usage: passport install <app> [port]"
-    dir=$(app_dir "$1")
-    p=$(port "${2:-}")
-    echo "==> building $1 ($dir)"
-    idf "$dir" build
-    echo "==> flashing $1 to $p"
-    idf "$dir" -p "$p" flash
-    echo "==> $1 installed"
+    parse_opts "$@"
+    [ ${#ARGS[@]} -ge 1 ] || die "usage: passport install <app> [--slot N] [--name \"Name\"] [port]"
+    app=${ARGS[0]}
+    dir=$(app_dir "$app")
+    p=$(port "${ARGS[1]:-}")
+    if [ "$app" = launcher ]; then
+        echo "==> building the app menu ($dir)"
+        idf "$dir" build
+        echo "==> flashing the app menu to $p (saved app data in nvs is kept)"
+        idf "$dir" -p "$p" flash
+        echo "==> menu installed; add apps with: passport install <app>  or  passport add <file.bin> <name>"
+    elif has_menu "$p"; then
+        echo "==> building $app ($dir)"
+        idf "$dir" build
+        slots "$p" install "$(app_bin "$dir")" "$app" "${NAME:-$(title_case "$app")}" ${SLOT:+"$SLOT"}
+    else
+        echo "==> building $app ($dir)"
+        idf "$dir" build
+        echo "==> flashing $app to $p (replaces what is on the Passport; for several apps: passport install launcher)"
+        idf "$dir" -p "$p" flash
+        echo "==> $app installed"
+    fi
+    ;;
+add)
+    parse_opts "$@"
+    [ ${#ARGS[@]} -ge 2 ] || die "usage: passport add <file.bin> <name> [--slot N] [port]"
+    [ -f "${ARGS[0]}" ] || die "no file ${ARGS[0]}"
+    p=$(port "${ARGS[2]:-}")
+    id=$(slug "${ARGS[1]}")
+    [ -n "$id" ] || die "give the app a name with letters or digits"
+    slots "$p" install "${ARGS[0]}" "$id" "${ARGS[1]}" ${SLOT:+"$SLOT"}
+    ;;
+slots)
+    slots "$(port "${1:-}")" show
+    ;;
+remove)
+    [ $# -ge 1 ] || die "usage: passport remove <app|slot> [port]"
+    slots "$(port "${2:-}")" remove "$1"
     ;;
 new)
     [ $# -eq 1 ] || die "usage: passport new <app>"
@@ -114,7 +192,7 @@ monitor)
     in_idf "$REPO" python -m esp_idf_monitor --port "$p"
     ;;
 *)
-    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
     [ -z "$cmd" ] || exit 1
     ;;
 esac
