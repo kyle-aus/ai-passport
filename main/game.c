@@ -60,7 +60,9 @@ static struct {
     int banner, dead_ticks;
     uint32_t ticks;
     int frame;                      // per-frame cache for the renderer
-    char hud_score[8], hud_hi[16];
+    char hud_score[8], hud_hi[16], hud_batt[16];
+    batt_state_t batt;
+    int batt_banner;                // ticks left on the in-run battery banner
 } g;
 
 // ---------------------------------------------------------------- colours
@@ -77,6 +79,8 @@ static struct {
 #define C_SUN       RGB(255, 222, 150)
 #define C_SUN_CORE  RGB(255, 246, 214)
 #define C_DUST      RGB(240, 214, 164)
+#define C_BATT_OK   RGB(110, 220, 110)
+#define C_BATT_LOW  RGB(245, 80, 60)
 
 // ---------------------------------------------------------------- dino art
 static const uint16_t DINO_PAL[8] = {
@@ -553,6 +557,7 @@ void game_tick(void)
     }
     tick_dust();
     if (g.banner > 0) g.banner--;
+    if (g.batt_banner > 0) g.batt_banner--;
 }
 
 void game_frame_begin(void)
@@ -560,6 +565,36 @@ void game_frame_begin(void)
     g.frame = dino_frame();
     snprintf(g.hud_score, sizeof(g.hud_score), "%05lu", (unsigned long)(g.score % 100000));
     snprintf(g.hud_hi, sizeof(g.hud_hi), "HI %05lu", (unsigned long)(g.hi % 100000));
+    if (g.batt.level == BATT_FULL) snprintf(g.hud_batt, sizeof(g.hud_batt), "FULL");
+    else snprintf(g.hud_batt, sizeof(g.hud_batt), "%d%%", g.batt.soc < 0 ? 0 : g.batt.soc > 100 ? 100 : g.batt.soc);
+}
+
+void game_battery(batt_state_t b)
+{
+    batt_level_t was = g.batt.level;
+    g.batt = b;
+    if (b.level == was) return;
+    switch (b.level) {
+    case BATT_LOW:                          // not when recovering from CRITICAL
+        if (was != BATT_CRITICAL) {
+            sfx_play(SFX_BATT_LOW);
+            g.batt_banner = 3 * TICK_HZ;
+        }
+        break;
+    case BATT_CRITICAL:
+        sfx_play(SFX_BATT_CRIT);
+        g.batt_banner = 3 * TICK_HZ;
+        break;
+    case BATT_FULL:                         // only when charging finishes, not at power-on
+        if (was == BATT_CHARGING) {
+            sfx_play(SFX_BATT_FULL);
+            g.batt_banner = 3 * TICK_HZ;
+        }
+        break;
+    default:
+        g.batt_banner = 0;
+        break;
+    }
 }
 
 // ---------------------------------------------------------------- rendering
@@ -626,8 +661,72 @@ static void text_c(strip_t *s, const char *t, int y, int scale, uint16_t c)
     gfx_text_shadow(s, t, (SCR_W - gfx_text_w(t, scale)) / 2, y, scale, c, C_SHADOW);
 }
 
+// Battery icon in the top-left corner: 20x11 body + nub, fill by percent, then
+// a charge bolt (computer connected) and the percentage. Rows 10..22.
+static const uint8_t BOLT[7] = {0x02, 0x04, 0x08, 0x1F, 0x02, 0x04, 0x08};
+
+static void draw_battery(strip_t *s)
+{
+    const batt_state_t *b = &g.batt;
+    if (b->level == BATT_UNKNOWN || s->y0 > 22) return;
+    const int x = 10, y = 10;
+    bool low = b->level == BATT_LOW || b->level == BATT_CRITICAL;
+    bool usb = b->level == BATT_CHARGING || b->level == BATT_FULL;
+    uint16_t txt = low ? C_BATT_LOW : C_PALE;
+
+    gfx_fill_rect(s, x + 1, y + 1, 20, 11, C_SHADOW);          // drop shadow
+    gfx_fill_rect(s, x, y, 20, 11, C_WHITE);                   // body outline
+    gfx_fill_rect(s, x + 20, y + 3, 2, 5, C_WHITE);            // nub
+    gfx_fill_rect(s, x + 1, y + 1, 18, 9, C_SHADOW);           // empty interior
+
+    int w = (b->soc * 16 + 50) / 100;
+    if (b->soc > 0 && w < 1) w = 1;
+    if (b->level == BATT_FULL) w = 16;
+    if (b->level == BATT_CHARGING && w < 16) w += (int)(g.ticks / 12) % (17 - w);   // filling animation
+    uint16_t fill = b->soc <= BATT_LOW_ON ? C_BATT_LOW : b->soc <= 40 ? C_GOLD : C_BATT_OK;
+    if (usb) fill = C_BATT_OK;
+    int blink = b->level == BATT_CRITICAL ? 10 : 20;
+    if (!low || (g.ticks / blink) % 2 == 0) gfx_fill_rect(s, x + 2, y + 2, w, 7, fill);
+
+    int tx = x + 26;
+    if (usb) {
+        for (int r = 0; r < 7; r++) {
+            for (int c = 0; c < 5; c++) {
+                if (BOLT[r] & (0x10 >> c)) {
+                    gfx_fill_rect(s, tx + c + 1, y + 2 + r + 1, 1, 1, C_SHADOW);
+                    gfx_fill_rect(s, tx + c, y + 2 + r, 1, 1, C_GOLD);
+                }
+            }
+        }
+        tx += 9;
+    }
+    gfx_text_shadow(s, g.hud_batt, tx, y + 2, 1, b->level == BATT_FULL ? C_BATT_OK : txt, C_SHADOW);
+}
+
+// Title and game-over screens: a two-line message right of the dino (x >= 89 clears it).
+static void draw_batt_alert(strip_t *s)
+{
+    switch (g.batt.level) {
+    case BATT_LOW:
+        text_c(s, "LOW BATTERY", 164, 2, C_GOLD);
+        text_c(s, "PLEASE CHARGE SOON", 184, 1, C_PALE);
+        break;
+    case BATT_CRITICAL:
+        if ((g.ticks / 15) % 2 == 0) text_c(s, "CHARGE NOW!", 164, 2, C_BATT_LOW);
+        text_c(s, "BATTERY ALMOST EMPTY", 184, 1, C_PALE);
+        break;
+    case BATT_FULL:
+        text_c(s, "BATTERY FULL", 164, 2, C_BATT_OK);
+        text_c(s, "YOU CAN UNPLUG", 184, 1, C_PALE);
+        break;
+    default:
+        break;
+    }
+}
+
 static void draw_hud(strip_t *s)
 {
+    draw_battery(s);
     if (g.st == ST_TITLE) {
         text_c(s, "DINO HOP", 34, 4, C_TITLE);
         text_c(s, "PRESS ANY BUTTON", 90, 2, C_WHITE);
@@ -640,16 +739,23 @@ static void draw_hud(strip_t *s)
         gfx_fill_rect(s, 236, 226, 64, 7, RGB(110, 70, 36));
         gfx_fill_rect(s, 236, 226, lvl * 64 / 150, 7, lvl >= 100 ? C_GOLD : RGB(120, 220, 110));
         gfx_fill_rect(s, 236 + 64 * 100 / 150, 225, 1, 9, C_WHITE);   // trigger threshold
+        draw_batt_alert(s);
         return;
     }
     int score_x = SCR_W - 14 - gfx_text_w(g.hud_score, 2);
     gfx_text_shadow(s, g.hud_hi, score_x - 16 - gfx_text_w(g.hud_hi, 2), 12, 2, C_PALE, C_SHADOW);
     gfx_text_shadow(s, g.hud_score, score_x, 12, 2, C_WHITE, C_SHADOW);
     if (g.st == ST_RUN && g.banner > 0 && (g.banner / 8) % 2 == 0) text_c(s, "NEW RECORD!", 52, 2, C_GOLD);
+    if (g.st == ST_RUN && g.batt_banner > 0 && (g.batt_banner / 8) % 2 == 0) {
+        const char *msg = g.batt.level == BATT_FULL ? "BATTERY FULL"
+                        : g.batt.level == BATT_CRITICAL ? "CHARGE NOW!" : "LOW BATTERY";
+        text_c(s, msg, 34, 2, g.batt.level == BATT_FULL ? C_BATT_OK : C_BATT_LOW);
+    }
     if (g.st == ST_DEAD) {
         text_c(s, "GAME OVER", 62, 3, C_WHITE);
         if (g.new_record) text_c(s, "NEW HIGH SCORE!", 98, 2, C_GOLD);
         if (g.dead_ticks >= DEAD_LOCK && (g.dead_ticks / 20) % 2 == 0) text_c(s, "PRESS TO RETRY", 124, 2, C_WHITE);
+        draw_batt_alert(s);
     }
 }
 

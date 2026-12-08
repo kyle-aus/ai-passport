@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "battery.h"
 #include "gfx.h"
 
 #define TICK_HZ 60
@@ -21,3 +22,4 @@ void game_tick(void);                       // fixed 1/60 s step
 void game_frame_begin(void);                // once per frame, before gfx_present
 void game_render(strip_t *s, void *ctx);    // gfx_render_fn
 bool game_on_title(void);
+void game_battery(batt_state_t b);          // once per frame: indicator + alerts

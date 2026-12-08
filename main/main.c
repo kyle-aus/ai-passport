@@ -52,6 +52,7 @@ void app_main(void)
     ESP_ERROR_CHECK(gfx_init(flip != 0));
     if (bsp_button_init(on_button, NULL) != ESP_OK) ESP_LOGE(TAG, "buttons unavailable");
     if (sfx_init(on_voice) != ESP_OK) ESP_LOGE(TAG, "sound unavailable");
+    batt_start();                                   // after audio: it shares the I2C bus
     ESP_LOGI(TAG, "Dino Hop ready, best %lu", (unsigned long)hi);
 
     const int64_t t0 = esp_timer_get_time();
@@ -63,6 +64,7 @@ void app_main(void)
     for (;;) {
         input_ev_t ev;
         while (xQueueReceive(s_evq, &ev, 0) == pdTRUE) game_input(&ev);
+        game_battery(batt_get());
 
         uint64_t due = (uint64_t)(esp_timer_get_time() - t0) * TICK_HZ / 1000000;
         for (int n = 0; ticks_done < due && n < 4; n++, ticks_done++) game_tick();
@@ -77,8 +79,10 @@ void app_main(void)
             if (usb_serial_jtag_is_connected()) {       // never block on logs when on battery
                 int env, floor, thr;
                 sfx_mic_stats(&env, &floor, &thr);
-                ESP_LOGI(TAG, "fps %d | mic env %d floor %d trigger %d | heap %u min %u", frames / 2, env, floor,
-                         thr, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                batt_state_t b = batt_get();
+                ESP_LOGI(TAG, "fps %d | mic env %d floor %d trigger %d | batt %d%% %d mV usb %d level %d | heap %u min %u",
+                         frames / 2, env, floor, thr, b.soc, b.mv, b.usb, b.level,
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                          (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
             }
             frames = 0;

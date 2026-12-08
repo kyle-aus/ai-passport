@@ -61,6 +61,19 @@ static const seg_t SND_DIE[] = {
     {W_SQ50, 330, 330, 120, 160, 140}, {W_SQ50, 262, 131, 420, 160, 0},
 };
 
+// Battery alerts: a falling two-tone warning, an urgent triple beep, a rising chime.
+static const seg_t SND_BATT_LOW[] = {
+    {W_SQ50, 880, 880, 120, 160, 160}, {W_SQ50, 880, 880, 50, 0, 0}, {W_SQ50, 587, 587, 220, 160, 0},
+};
+static const seg_t SND_BATT_CRIT[] = {
+    {W_SQ25, 988, 988, 90, 190, 190}, {W_SQ25, 988, 988, 60, 0, 0}, {W_SQ25, 988, 988, 90, 190, 190},
+    {W_SQ25, 988, 988, 60, 0, 0}, {W_SQ25, 988, 988, 200, 190, 0},
+};
+static const seg_t SND_BATT_FULL[] = {
+    {W_SQ12, 784, 784, 80, 150, 150}, {W_SQ12, 988, 988, 80, 150, 150}, {W_SQ12, 1175, 1175, 80, 160, 160},
+    {W_SQ12, 1568, 1568, 300, 170, 0},
+};
+
 typedef struct {
     const seg_t *seg;               // NULL = silent
     uint8_t n, i;
@@ -92,6 +105,9 @@ static void start_sfx(uint8_t id)
     case SFX_SCORE: voice_start(&s_ch[1], SND_SCORE, N(SND_SCORE)); break;
     case SFX_HIGH:  voice_start(&s_ch[1], SND_HIGH, N(SND_HIGH)); break;
     case SFX_DIE:   s_ch[1].seg = NULL; voice_start(&s_ch[0], SND_DIE, N(SND_DIE)); break;
+    case SFX_BATT_LOW:  voice_start(&s_ch[1], SND_BATT_LOW, N(SND_BATT_LOW)); break;
+    case SFX_BATT_CRIT: voice_start(&s_ch[1], SND_BATT_CRIT, N(SND_BATT_CRIT)); break;
+    case SFX_BATT_FULL: voice_start(&s_ch[1], SND_BATT_FULL, N(SND_BATT_FULL)); break;
     }
 }
 

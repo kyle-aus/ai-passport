@@ -10,6 +10,9 @@ typedef enum {
     SFX_SCORE,
     SFX_HIGH,
     SFX_DIE,
+    SFX_BATT_LOW,       // battery dropped to LOW
+    SFX_BATT_CRIT,      // battery dropped to CRITICAL
+    SFX_BATT_FULL,      // battery finished charging
 } sfx_id_t;
 
 // Starts the audio task. on_voice() is called (from the audio task) each time a
