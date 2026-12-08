@@ -124,7 +124,7 @@ case "$cmd" in
 list)
     git -C "$REPO" fetch -q origin || true
     {
-        git -C "$REPO" for-each-ref --format='%(refname:lstrip=3)' 'refs/remotes/origin/feature/*'
+        git -C "$REPO" for-each-ref --format='%(refname:lstrip=4)' 'refs/remotes/origin/feature/*'
         git -C "$REPO" for-each-ref --format='%(refname:lstrip=3)' 'refs/heads/feature/*'
     } | sort -u | while read -r app; do
         mark=" "
