@@ -1,4 +1,13 @@
+# AI Passport app menu: the menu in factory, up to four apps in ota_0..ota_3.
+# nvs and phy_init stay where every Passport app expects them, so switching to
+# this layout keeps the apps' saved data.
 # Name,   Type, SubType, Offset,   Size,     Flags
 nvs,      data, nvs,     0x9000,   0x6000,
 phy_init, data, phy,     0xf000,   0x1000,
-factory,  app,  factory, 0x10000,  0x7f0000,
+factory,  app,  factory, 0x10000,  0x80000,
+otadata,  data, ota,     0x90000,  0x2000,
+applist,  data, 0x40,    0x92000,  0x1000,
+ota_0,    app,  ota_0,   0xa0000,  0x1d0000,
+ota_1,    app,  ota_1,   0x270000, 0x1d0000,
+ota_2,    app,  ota_2,   0x440000, 0x1d0000,
+ota_3,    app,  ota_3,   0x610000, 0x1d0000,

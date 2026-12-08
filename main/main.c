@@ -1,279 +1,272 @@
-// main/main.c —— FoloToy AI Passport BSP 驱动参考示例:初始化 + 菜单 + 按键分发。
+// main.c - app menu for the FoloToy AI Passport (ESP32-C3).
 //
-// 按键语义(全局统一):
-//   上/下 短按   菜单中=移动选中项;演示页中=该页自定义
-//   确定  短按   菜单中=进入选中项;演示页中=该页自定义
-//   确定  长按   演示页中=返回菜单(由本文件统一拦截)
-#include "bsp_i2c.h"
-#include "bsp_display.h"
+// Lives in the factory partition. The bootloader (bootloader_components/main)
+// starts it on every power-on; it lists the apps installed in ota_0..ota_3,
+// and OK makes the chosen one the boot app and restarts into it. Until the
+// next power-on every reset (deep-sleep wake, crash) goes back to that app.
+#include <stdio.h>
+#include <string.h>
+#include "applist.h"
 #include "bsp_button.h"
-#include "bsp_audio.h"
-#include "bsp_battery.h"
-#include "bsp_pins.h"      // 错误日志里要打印 BSP_LCD_* 引脚号
-#include "demo.h"
-#include "demo_navigation.h"
-#include "key_guard.h"
-#include "ui_pixel.h"
-#include "lvgl.h"
+#include "bsp_display.h"
+#include "esp_app_desc.h"
 #include "esp_log.h"
-#include "esp_sleep.h"
+#include "esp_ota_ops.h"
+#include "esp_partition.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "gfx.h"
 
-static const char *TAG = "main";
+static const char *TAG = "menu";
 
-static const demo_entry_t DEMOS[] = {
-    { .name = "Display", .enter = demo_display_enter, .exit = demo_display_exit,
-      .key = demo_display_key },
-    { .name = "Button", .enter = demo_button_enter, .exit = demo_button_exit,
-      .key = demo_button_key },
-    { .name = "Audio", .enter = demo_audio_enter, .exit = demo_audio_exit,
-      .key = demo_audio_key, .start = demo_audio_start, .stop = demo_audio_stop },
-    { .name = "Battery", .enter = demo_battery_enter, .exit = demo_battery_exit,
-      .key = demo_battery_key },
-    { .name = "Wi-Fi", .enter = demo_wifi_enter, .exit = demo_wifi_exit,
-      .key = demo_wifi_key, .start = demo_wifi_start, .stop = demo_wifi_stop },
-    { .name = "BLE", .enter = demo_ble_enter, .exit = demo_ble_exit,
-      .key = demo_ble_key, .start = demo_ble_start, .stop = demo_ble_stop },
-    { .name = "Low Power", .enter = demo_low_power_enter, .exit = demo_low_power_exit,
-      .key = demo_low_power_key, .start = demo_low_power_start, .stop = demo_low_power_stop },
-};
-#define DEMO_COUNT (sizeof(DEMOS) / sizeof(DEMOS[0]))
-#define INPUT_QUEUE_DEPTH 8
+#define MAX_SLOTS      4
+#define NAME_LEN       32
+#define DIM_AFTER_US   (30 * 1000000LL)
+#define OFF_AFTER_US   (60 * 1000000LL)
+#define BL_ON          90
+#define BL_DIM         15
+
+#define CARD_X         10
+#define CARD_W         220
+#define CARD_H         46
+#define CARD_Y0        78
+#define CARD_STEP      54
+
+#define C_BG           RGB(14, 18, 38)
+#define C_STAR         RGB(90, 104, 160)
+#define C_STAR_HI      RGB(200, 210, 255)
+#define C_TITLE        RGB(255, 196, 64)
+#define C_SUB          RGB(130, 145, 200)
+#define C_CARD         RGB(32, 40, 74)
+#define C_CARD_TXT     RGB(205, 214, 238)
+#define C_BADGE        RGB(58, 70, 120)
+#define C_EMPTY        RGB(22, 28, 54)
+#define C_EMPTY_TXT    RGB(72, 82, 116)
+#define C_SEL          RGB(255, 196, 64)
+#define C_SEL_TXT      RGB(42, 26, 8)
+#define C_WHITE        RGB(255, 255, 255)
+
+typedef struct {
+    const esp_partition_t *part;
+    bool valid;
+    char name[NAME_LEN];
+} slot_t;
 
 typedef struct {
     bsp_btn_t btn;
-    bsp_btn_ev_t event;
-} input_event_t;
+    bsp_btn_ev_t ev;
+} btn_ev_t;
 
-// 各外设初始化结果:失败的项在菜单里标 [FAIL] 且不允许进入。
-static bool s_ok[DEMO_COUNT];
+static slot_t s_slot[MAX_SLOTS];
+static int s_count;          // app slots in the partition table
+static int s_valid;          // ... that hold an app
+static int s_sel = -1;       // selected slot index, -1 = none
+static int s_last = -1;      // slot the device would boot without the menu
+static uint32_t s_frame;
+static const char *s_status;
+static QueueHandle_t s_evq;
 
-static lv_obj_t *s_menu_scr;
-static lv_obj_t *s_cards[DEMO_COUNT];
-static lv_obj_t *s_rows[DEMO_COUNT];
-static lv_obj_t *s_mascot;
-static demo_navigation_t s_navigation;
-static QueueHandle_t s_input_queue;
-static TaskHandle_t s_input_task;
-static volatile bool s_input_ready;
-
-static void menu_refresh(void) {
-    for (size_t i = 0; i < DEMO_COUNT; i++) {
-        lv_label_set_text_fmt(s_rows[i], "%s%s",
-                              DEMOS[i].name,
-                              s_ok[i] ? "" : "  [FAIL]");
-        ui_pixel_set_selected(s_cards[i], i == s_navigation.selected, s_ok[i]);
-        lv_obj_set_style_text_color(s_rows[i],
-            s_ok[i] ? lv_color_hex(UI_INK) : lv_color_hex(0x7A2020), 0);
-    }
+static void on_button(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
+{
+    btn_ev_t e = { btn, ev };
+    xQueueSend(s_evq, &e, 0);
 }
 
-static void menu_build(void) {
-    s_menu_scr = ui_pixel_screen_create("FoloToy");
-
-    for (size_t i = 0; i < DEMO_COUNT; i++) {
-        int x = 11 + (int)(i % 2) * 112;
-        int y = 52 + (int)(i / 2) * 47;
-        s_cards[i] = ui_pixel_panel_create(s_menu_scr, x, y, 102, 40, UI_PAPER);
-        s_rows[i] = lv_label_create(s_cards[i]);
-        lv_obj_set_style_text_font(s_rows[i], &lv_font_montserrat_14, 0);
-        lv_obj_set_style_text_align(s_rows[i], LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_center(s_rows[i]);
+static void scan_slots(void)
+{
+    static char list[1024];
+    size_t list_len = 0;
+    const esp_partition_t *al = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "applist");
+    if (al) {
+        list_len = al->size < sizeof list ? al->size : sizeof list;
+        if (esp_partition_read(al, 0, list, list_len) != ESP_OK) list_len = 0;
     }
 
-    s_mascot = ui_pixel_mascot_create(s_menu_scr, 101, 242);
-
-    menu_refresh();
-    lv_screen_load(s_menu_scr);
-}
-
-static void enter_menu(void) {
-    menu_build();
-}
-
-static demo_nav_input_t navigation_input(bsp_btn_t btn, bsp_btn_ev_t event) {
-    if (event == BSP_BTN_LONG && btn == BSP_BTN_OK) return DEMO_NAV_INPUT_OK_LONG;
-    if (event != BSP_BTN_CLICK) return DEMO_NAV_INPUT_OTHER;
-    if (btn == BSP_BTN_UP) return DEMO_NAV_INPUT_UP_CLICK;
-    if (btn == BSP_BTN_DOWN) return DEMO_NAV_INPUT_DOWN_CLICK;
-    if (btn == BSP_BTN_OK) return DEMO_NAV_INPUT_OK_CLICK;
-    return DEMO_NAV_INPUT_OTHER;
-}
-
-static void process_input(const input_event_t *input) {
-    demo_nav_input_t nav_input = navigation_input(input->btn, input->event);
-
-    if (s_navigation.active >= 0) {
-        demo_nav_result_t result = demo_navigation_handle(&s_navigation, nav_input, true);
-        const demo_entry_t *demo = &DEMOS[result.index];
-        if (result.action == DEMO_NAV_ACTION_EXIT) {
-            esp_err_t e = demo->stop ? demo->stop() : ESP_OK;
-            if (e != ESP_OK) {
-                ESP_LOGE(TAG, "%s 页面停止失败: %s", demo->name, esp_err_to_name(e));
-                return;
-            }
-            if (!bsp_lvgl_lock(500)) return;
-            demo->exit();
-            demo_navigation_complete_exit(&s_navigation);
-            enter_menu();
-            bsp_lvgl_unlock();
-        } else if (result.action == DEMO_NAV_ACTION_FORWARD) {
-            demo->key(input->btn, input->event);
+    const esp_partition_t *boot = esp_ota_get_boot_partition();
+    for (int i = 0; i < MAX_SLOTS; i++) {
+        const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_APP,
+                                                            ESP_PARTITION_SUBTYPE_APP_OTA_MIN + i, NULL);
+        if (!p) break;
+        slot_t *s = &s_slot[s_count++];
+        s->part = p;
+        esp_app_desc_t d;
+        s->valid = esp_ota_get_partition_description(p, &d) == ESP_OK;
+        if (!s->valid) continue;
+        s_valid++;
+        if (!applist_lookup(list, list_len, p->label, s->name, sizeof s->name) &&
+            !applist_pretty_project(d.project_name, s->name, sizeof s->name)) {
+            snprintf(s->name, sizeof s->name, "APP %d", i + 1);
         }
+        if (boot && boot->address == p->address) s_last = s_count - 1;
+        ESP_LOGI(TAG, "%s @0x%06lx: %s (%s, IDF %s)", p->label, (unsigned long)p->address,
+                 s->name, d.project_name, d.idf_ver);
+    }
+    if (s_last >= 0) {
+        s_sel = s_last;
+    } else {
+        for (int i = 0; i < s_count; i++) {
+            if (s_slot[i].valid) { s_sel = i; break; }
+        }
+    }
+}
+
+static void move_sel(int dir)
+{
+    if (s_valid == 0) return;
+    int i = s_sel;
+    do {
+        i = (i + dir + s_count) % s_count;
+    } while (!s_slot[i].valid);
+    s_sel = i;
+}
+
+static void text_c(strip_t *s, const char *t, int y, int scale, uint16_t c)
+{
+    gfx_text(s, t, (SCR_W - gfx_text_w(t, scale)) / 2, y, scale, c);
+}
+
+// Filled box with 2-pixel bevelled corners.
+static void box(strip_t *s, int x, int y, int w, int h, uint16_t c)
+{
+    gfx_fill_rect(s, x + 2, y, w - 4, 1, c);
+    gfx_fill_rect(s, x + 1, y + 1, w - 2, 1, c);
+    gfx_fill_rect(s, x, y + 2, w, h - 4, c);
+    gfx_fill_rect(s, x + 1, y + h - 2, w - 2, 1, c);
+    gfx_fill_rect(s, x + 2, y + h - 1, w - 4, 1, c);
+}
+
+static void draw_stars(strip_t *s)
+{
+    uint32_t r = 0x2545F491;
+    for (int i = 0; i < 28; i++) {
+        r = r * 1664525u + 1013904223u;
+        int x = (int)(r >> 8) % SCR_W;
+        r = r * 1664525u + 1013904223u;
+        int y = (int)(r >> 8) % SCR_H;
+        bool hi = ((s_frame / 12 + (uint32_t)i * 7) % 23) == 0;   // a few twinkle at a time
+        gfx_fill_rect(s, x, y, hi ? 2 : 1, hi ? 2 : 1, hi ? C_STAR_HI : C_STAR);
+    }
+}
+
+static void draw_card(strip_t *s, int i)
+{
+    const slot_t *sl = &s_slot[i];
+    int y = CARD_Y0 + i * CARD_STEP;
+    if (y >= s->y1 || y + CARD_H <= s->y0) return;
+    bool sel = i == s_sel;
+    bool blink = sel && s_status && (s_frame / 3) % 2;   // launching: flash the card
+
+    uint16_t fill = !sl->valid ? C_EMPTY : sel ? C_SEL : C_CARD;
+    uint16_t txt = !sl->valid ? C_EMPTY_TXT : sel ? C_SEL_TXT : C_CARD_TXT;
+    if (blink) fill = C_WHITE;
+    if (sel) box(s, CARD_X - 2, y - 2, CARD_W + 4, CARD_H + 4, C_WHITE);
+    box(s, CARD_X, y, CARD_W, CARD_H, fill);
+
+    char num[2] = { (char)('1' + i), 0 };
+    int bx = CARD_X + 8, by = y + 10;
+    box(s, bx, by, 26, 26, !sl->valid ? C_EMPTY : sel ? C_SEL_TXT : C_BADGE);
+    gfx_text(s, num, bx + 8, by + 6, 2, !sl->valid ? C_EMPTY_TXT : sel ? C_SEL : C_WHITE);
+
+    int tx = CARD_X + 44, avail = CARD_W - 44 - 4;
+    if (!sl->valid) {
+        gfx_text(s, "EMPTY", tx, y + 20, 1, txt);
         return;
     }
+    int scale = gfx_text_w(sl->name, 2) <= avail ? 2 : 1;
+    char name[NAME_LEN];
+    snprintf(name, sizeof name, "%s", sl->name);
+    name[(avail + 1) / 6 < NAME_LEN ? (avail + 1) / 6 : NAME_LEN - 1] = '\0';   // clip at scale 1
+    bool sub = i == s_last;
+    int ty = sub ? y + 10 : y + (CARD_H - 7 * scale) / 2;
+    gfx_text(s, name, tx, ty, scale, txt);
+    if (sub) gfx_text(s, "LAST PLAYED", tx, y + 30, 1, sel ? C_SEL_TXT : C_SUB);
+}
 
-    if (nav_input == DEMO_NAV_INPUT_OTHER || nav_input == DEMO_NAV_INPUT_OK_LONG) return;
-    if (!bsp_lvgl_lock(500)) return;
-    demo_nav_result_t result = demo_navigation_handle(
-        &s_navigation, nav_input, s_ok[s_navigation.selected]);
-    if (result.action == DEMO_NAV_ACTION_REFRESH) {
-        menu_refresh();
-        ui_pixel_mascot_jump(s_mascot);
-    } else if (result.action == DEMO_NAV_ACTION_ENTER) {
-        const demo_entry_t *demo = &DEMOS[result.index];
-        ui_pixel_mascot_jump(s_mascot);
-        lv_obj_delete(s_menu_scr);
-        s_menu_scr = NULL;
-        s_mascot = NULL;
-        demo->enter();
-        bsp_lvgl_unlock();
+static void render(strip_t *s, void *ctx)
+{
+    gfx_fill_rect(s, 0, s->y0, SCR_W, STRIP_H, C_BG);
+    draw_stars(s);
+    if (s->y0 < 70) {
+        text_c(s, "GAMES", 20, 4, C_TITLE);
+        text_c(s, "AI PASSPORT", 56, 1, C_SUB);
+    }
+    if (s_valid == 0) {
+        text_c(s, "NO GAMES YET", 120, 2, C_CARD_TXT);
+        text_c(s, "ON YOUR COMPUTER, RUN:", 160, 1, C_SUB);
+        text_c(s, "PASSPORT INSTALL <APP>", 176, 1, C_WHITE);
+        return;
+    }
+    for (int i = 0; i < s_count; i++) draw_card(s, i);
+    if (s_status) text_c(s, s_status, 298, 1, C_WHITE);
+    else text_c(s, "UP/DOWN: CHOOSE   OK: PLAY", 298, 1, C_SUB);
+}
 
-        esp_err_t e = demo->start ? demo->start() : ESP_OK;
+static void launch(void)
+{
+    if (s_sel < 0 || !s_slot[s_sel].valid) return;
+    const slot_t *sl = &s_slot[s_sel];
+    static char msg[48];
+    snprintf(msg, sizeof msg, "STARTING %s...", sl->name);
+    s_status = msg;
+    for (int i = 0; i < 6; i++) {                       // ~200 ms of feedback while otadata is written
+        gfx_present(render, NULL);
+        s_frame++;
+        vTaskDelay(pdMS_TO_TICKS(33));
+    }
+    const esp_partition_t *boot = esp_ota_get_boot_partition();
+    if (!boot || boot->address != sl->part->address) {  // otadata is only rewritten on a change
+        esp_err_t e = esp_ota_set_boot_partition(sl->part);
         if (e != ESP_OK) {
-            ESP_LOGE(TAG, "%s 页面启动失败: %s", demo->name, esp_err_to_name(e));
+            ESP_LOGE(TAG, "can't select %s: %s", sl->part->label, esp_err_to_name(e));
+            s_status = "THAT APP WON'T START - REINSTALL IT";
+            return;
         }
-        return;
     }
-    bsp_lvgl_unlock();
+    ESP_LOGI(TAG, "starting %s from %s", sl->name, sl->part->label);
+    bsp_display_backlight(0);
+    esp_restart();
 }
 
-static void input_task(void *arg) {
-    (void)arg;
-    input_event_t input;
+void app_main(void)
+{
+    s_evq = xQueueCreate(16, sizeof(btn_ev_t));
+    scan_slots();
+    ESP_ERROR_CHECK(gfx_init());
+    gfx_present(render, NULL);                          // draw before the backlight comes on
+    bsp_display_backlight(BL_ON);
+    if (bsp_button_init(on_button, NULL) != ESP_OK) ESP_LOGE(TAG, "buttons unavailable");
+    ESP_LOGI(TAG, "menu ready: %d of %d slots used", s_valid, s_count);
+
+    int64_t last_input = esp_timer_get_time();
+    int bl = BL_ON;
+    TickType_t wake = xTaskGetTickCount();
     for (;;) {
-        if (xQueueReceive(s_input_queue, &input, portMAX_DELAY) == pdTRUE) {
-            process_input(&input);
+        btn_ev_t e;
+        while (xQueueReceive(s_evq, &e, 0) == pdTRUE) {
+            if (e.ev != BSP_BTN_PRESS) continue;
+            last_input = esp_timer_get_time();
+            if (bl != BL_ON) {                          // first press only wakes the screen
+                bl = BL_ON;
+                bsp_display_backlight(bl);
+                continue;
+            }
+            if (s_status && strncmp(s_status, "STARTING", 8) != 0) s_status = NULL;
+            if (e.btn == BSP_BTN_UP) move_sel(-1);
+            else if (e.btn == BSP_BTN_DOWN) move_sel(1);
+            else if (e.btn == BSP_BTN_OK) launch();
         }
-    }
-}
 
-static esp_err_t input_dispatch_init(void) {
-    s_input_queue = xQueueCreate(INPUT_QUEUE_DEPTH, sizeof(input_event_t));
-    if (!s_input_queue) return ESP_ERR_NO_MEM;
-    if (xTaskCreate(input_task, "demo_input", 4096, NULL, 5, &s_input_task) != pdPASS) {
-        vQueueDelete(s_input_queue);
-        s_input_queue = NULL;
-        return ESP_ERR_NO_MEM;
-    }
-    return ESP_OK;
-}
-
-static void input_dispatch_deinit(void) {
-    s_input_ready = false;
-    if (s_input_task) {
-        vTaskDelete(s_input_task);
-        s_input_task = NULL;
-    }
-    if (s_input_queue) {
-        vQueueDelete(s_input_queue);
-        s_input_queue = NULL;
-    }
-}
-
-// Waking from deep sleep by key reboots the chip while that key is still held: the
-// button component starts a few hundred milliseconds later, registers a press that
-// is already down, and grades it a long press once it has been down for its
-// threshold (500 ms here), so an unintended action fires almost immediately. Drop
-// key actions until that press comes up; the deadline is only a safety net so a
-// stuck key cannot leave the pad dead. The state machine lives in key_guard.h so it
-// can be unit-tested without the rest of the demo.
-#define KEY_GUARD_MAX_US (10LL * 1000 * 1000)
-static key_guard_t s_key_guard;
-
-// button callbacks run on the shared esp_timer task; enqueue only and return immediately.
-static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user) {
-    (void)user;
-    // Consume the guard before the readiness check: a release can arrive after the
-    // post-init voltage sample but before input dispatch is ready, and dropping it
-    // here would leave the guard armed to swallow the next real press.
-    const bool was_armed = s_key_guard.armed;
-    if (key_guard_consume(&s_key_guard, ev == BSP_BTN_RELEASE, esp_timer_get_time())) {
-        // The release and the deadline both arrive on this task; log the disarm
-        // transition once it happens.
-        if (was_armed && !s_key_guard.armed) {
-            ESP_LOGI(TAG, "唤醒键已松手,按键恢复响应");
+        int64_t idle = esp_timer_get_time() - last_input;
+        int want = idle >= OFF_AFTER_US ? 0 : idle >= DIM_AFTER_US ? BL_DIM : BL_ON;
+        if (want != bl) {
+            bl = want;
+            bsp_display_backlight(bl);
         }
-        return;
+        if (bl > 0) gfx_present(render, NULL);
+        s_frame++;
+        xTaskDelayUntil(&wake, pdMS_TO_TICKS(bl > 0 ? 33 : 100));
     }
-    if (!s_input_ready || !s_input_queue) return;
-    const input_event_t input = { .btn = btn, .event = ev };
-    (void)xQueueSend(s_input_queue, &input, 0);
-}
-
-void app_main(void) {
-    ESP_LOGI(TAG, "FoloToy AI Passport BSP demo 启动");
-    const uint32_t wake_causes = esp_sleep_get_wakeup_causes();
-    if (wake_causes & ~(1u << ESP_SLEEP_WAKEUP_UNDEFINED)) {
-        ESP_LOGI(TAG, "休眠唤醒原因位图: 0x%02x", (unsigned)wake_causes);
-    }
-    // 按键唤醒时,那颗键在整个启动期间还按着。先挡住它的动作(见 on_key)。
-    if (wake_causes & (1u << ESP_SLEEP_WAKEUP_GPIO)) {
-        key_guard_arm(&s_key_guard, esp_timer_get_time(), KEY_GUARD_MAX_US);
-        ESP_LOGI(TAG, "按键唤醒:先屏蔽按键动作,直到那颗键松手");
-    }
-
-    bsp_i2c_init();
-    bsp_i2c_scan();
-
-    // 屏幕是本 demo 的 UI 载体,失败就没有菜单可言 —— 打清楚日志后退出,
-    // 不做"串口菜单"降级(那会让本文件复杂一倍,违背参考示例的初衷)。
-    if (bsp_display_init() != ESP_OK || !bsp_lvgl_init()) {
-        ESP_LOGE(TAG, "显示/LVGL 初始化失败,demo 无法继续。"
-                      "检查 SPI 接线(MOSI=%d SCLK=%d CS=%d DC=%d BL=%d)",
-                 BSP_LCD_MOSI, BSP_LCD_SCLK, BSP_LCD_CS, BSP_LCD_DC, BSP_LCD_BL);
-        return;
-    }
-    bsp_display_backlight(100);
-
-    demo_navigation_init(&s_navigation, DEMO_COUNT);
-
-    // 其余外设单项失败不阻塞:菜单里标 [FAIL],其他项照常可测。
-    s_ok[0] = true;                                   // Display 已确认可用
-    esp_err_t input_err = input_dispatch_init();
-    esp_err_t button_err = input_err == ESP_OK
-                         ? bsp_button_init(on_key, NULL)
-                         : ESP_ERR_INVALID_STATE;
-    s_ok[1] = input_err == ESP_OK && button_err == ESP_OK;
-    if (input_err != ESP_OK) {
-        ESP_LOGE(TAG, "按键事件任务创建失败: %s", esp_err_to_name(input_err));
-    } else if (button_err != ESP_OK) {
-        ESP_LOGE(TAG, "按键初始化失败: %s", esp_err_to_name(button_err));
-        input_dispatch_deinit();
-    } else if (s_key_guard.armed) {
-        // 若唤醒键在按键驱动启动前就已松手,组件不会产生 release 事件,守卫会一直
-        // 拦到兜底。初始化完成后按真实电压同步一次:已松手立即撤防。
-        const bool released = bsp_button_read_mv() >= BSP_BTN_MV_RELEASED_MIN;
-        key_guard_sync_released(&s_key_guard, released);
-        if (!s_key_guard.armed) {
-            ESP_LOGI(TAG, "唤醒键在按键驱动启动前已松手,提前撤防");
-        }
-    }
-    s_ok[2] = (bsp_audio_init() == ESP_OK);
-    s_ok[3] = (bsp_battery_init() == ESP_OK);
-    s_ok[4] = true;                                    // 页面内按需初始化并显示错误
-    s_ok[5] = true;
-    s_ok[6] = true;
-
-    if (bsp_lvgl_lock(1000)) {
-        enter_menu();
-        bsp_lvgl_unlock();
-        s_input_ready = true;
-    }
-
-    ESP_LOGI(TAG, "就绪:Display=%d Button=%d Audio=%d Battery=%d",
-             s_ok[0], s_ok[1], s_ok[2], s_ok[3]);
 }
